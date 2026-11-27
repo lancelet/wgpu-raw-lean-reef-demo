@@ -119,6 +119,13 @@ structure Renderer where
   shaftBlend  : RenderPipeline
   shaftBlendLayout : BindGroupLayout
   shaftBlendData   : IO.Ref (Option BindGroup)
+  /-- The shafts' light smoothed at its own size, along x into a second
+  target of its size, and back along y (`shaders/shaftblend.wgsl`): the
+  pipelines, the second target, and the bind group that reads it. -/
+  shaftBlurX       : RenderPipeline
+  shaftBlurY       : RenderPipeline
+  shaftBlurTarget  : IO.Ref (Option TextureView)
+  shaftBlurData    : IO.Ref (Option BindGroup)
   shaftSampler     : Sampler
   /-- The scene's light made colour for the display, with its bind group's
   layout (the bind group is made with the scene's target). -/
@@ -377,6 +384,15 @@ def Renderer.create (device : Device) (format : TextureFormat)
       targets    := #[{ format := sceneFormat, blend := some addBlend }]
     }
   }
+  let shaftBlur (entry : String) := device.createRenderPipeline {
+    label    := "shaft blur"
+    layout   := some shaftBlendPipelineLayout
+    vertex   := { module := shaftBlendModule, entryPoint := some "vs" }
+    fragment := some {
+      module := shaftBlendModule, entryPoint := some entry
+      targets := #[{ format := shaftFormat }] } }
+  let shaftBlurX ← shaftBlur "fs_x"
+  let shaftBlurY ← shaftBlur "fs_y"
   let shaftSampler ← device.createSampler (some {
     label := "shafts", addressModeU := .clampToEdge, addressModeV := .clampToEdge,
     magFilter := .linear, minFilter := .linear })
@@ -472,6 +488,8 @@ def Renderer.create (device : Device) (format : TextureFormat)
     device, format, backdrop, surface, snow, bommies, seabed, mirrorFrame, mirrorNodes, mirrorData, mirrorLayout,
     mirrorSampler, surfaceIndices, shafts, shaftLayout, sand,
     sandWire, grid, frame, data, horizons, caustics, shaftBlend, shaftBlendLayout,
+    shaftBlurX, shaftBlurY,
+    shaftBlurTarget := ← IO.mkRef none, shaftBlurData := ← IO.mkRef none,
     shaftSampler, resolve, resolveLayout
     shaftData      := ← IO.mkRef none
     shaftTarget    := ← IO.mkRef none
@@ -563,6 +581,20 @@ def Renderer.depthFor (r : Renderer) (width height : UInt32) : IO Depth := do
   }
   let halfView ← half.createView none
   r.shaftTarget.set (some halfView)
+  let blurred ← r.device.createTexture {
+    label  := "shafts blurred"
+    usage  := .renderAttachment ||| .textureBinding
+    size   := { width := max 1 (width / 4), height := max 1 (height / 4) }
+    format := shaftFormat
+  }
+  let blurredView ← blurred.createView none
+  r.shaftBlurTarget.set (some blurredView)
+  r.shaftBlurData.set (some (← r.device.createBindGroup {
+    label   := "shaft blur"
+    layout  := r.shaftBlendLayout
+    entries := #[{ binding := 0, textureView := some blurredView },
+                 { binding := 1, sampler := some r.shaftSampler }]
+  }))
   r.shaftBlendData.set (some (← r.device.createBindGroup {
     label   := "shaft blend"
     layout  := r.shaftBlendLayout
@@ -719,8 +751,9 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The light in the water, at half size, reading the scene's depth;
   -- then added over the scene, smoothed.
-  if let (some data, some target, some blendData) :=
-      (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get) then
+  if let (some data, some target, some blendData, some blurTarget, some blurData) :=
+      (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get,
+       ← r.shaftBlurTarget.get, ← r.shaftBlurData.get) then
     let pass ← encoder.beginRenderPass {
       label := "shafts"
       colorAttachments := #[{ view := some target, loadOp := .clear, storeOp := .store }]
@@ -731,6 +764,17 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     pass.setPipeline r.shafts
     pass.draw 3 1 0 0
     pass.«end»
+    -- Smoothed at its own size: along x, and back along y.
+    for (pipe, into, source) in [(r.shaftBlurX, blurTarget, blendData), (r.shaftBlurY, target, blurData)] do
+      let pass ← encoder.beginRenderPass {
+        label := "shafts smoothed"
+        colorAttachments := #[{ view := some into, loadOp := .clear, storeOp := .store }]
+      }
+      pass.setBindGroup 0 (some r.data) #[]
+      pass.setBindGroup 1 (some source) #[]
+      pass.setPipeline pipe
+      pass.draw 3 1 0 0
+      pass.«end»
     let pass ← encoder.beginRenderPass {
       label := "shafts blended"
       colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]

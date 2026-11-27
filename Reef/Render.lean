@@ -78,6 +78,10 @@ structure Depth where
   mirror      : TextureView
   mirrorDepth : TextureView
   mirrorData  : BindGroup
+  /-- What the rock's march finds, a pixel (`Reef.marchedFormats`), and
+  the bind group its shading reads them by. -/
+  marched     : Array TextureView
+  marchedData : BindGroup
 
 /-- What drawing a frame needs, made once. -/
 structure Renderer where
@@ -268,7 +272,7 @@ split in three (which costs a little: the scene stored and loaded again
 between them). -/
 def passes (profile : Bool) : Array String :=
   if profile then
-    #["caustics", "snow", "mirror", "rock", "sand", "surface", "shafts", "resolve"]
+    #["caustics", "snow", "mirror", "march", "shade", "sand", "surface", "shafts", "resolve"]
   else #["frame"]
 
 /-- A renderer drawing into targets of `format`, the floor `floor`, its
@@ -531,8 +535,17 @@ def Renderer.depthFor (r : Renderer) (width height : UInt32) : IO Depth := do
     entries := #[{ binding := 0, textureView := some mirror },
                  { binding := 1, sampler := some r.mirrorSampler }]
   }
+  let marched ← marchedFormats.mapM fun format => do
+    let t ← r.device.createTexture {
+      label := "rock marched", usage := .renderAttachment ||| .textureBinding
+      size := { width, height }, format }
+    t.createView none
+  let marchedData ← r.device.createBindGroup {
+    label := "rock marched", layout := r.bommies.baker.shadeLayout
+    entries := #[{ binding := 0, textureView := marched[0]? },
+                 { binding := 1, textureView := marched[1]? }] }
   let d : Depth := { texture, view := ← texture.createView none, width, height,
-                     scene, resolve, mirror, mirrorData
+                     scene, resolve, mirror, mirrorData, marched, marchedData
                      mirrorDepth := ← mirrorDepthTexture.createView none }
   r.depth.set (some d)
   -- The shafts read it: their bind group made for it; and their target,
@@ -651,19 +664,33 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The scene, in light: the water behind, the sand, the surface; its
   -- depth kept.
-  -- (Profiling, three passes: the rock, the sand, the surface.)
+  -- The rock's march, first: what it finds at each pixel, and its depth,
+  -- which the scene's pass goes on with.
+  let pass ← encoder.beginRenderPass {
+    colorAttachments := depth.marched.map fun view =>
+      { view := some view, loadOp := .clear, storeOp := .store
+        clearValue := { r := 0, g := 0, b := 0, a := 0 } }
+    depthStencilAttachment := some {
+      view := depth.view, depthLoadOp := .clear, depthStoreOp := .store
+      depthClearValue := some 1 }
+    timestampWrites := if profile then part 3 else Timing.beginsFor r.timing 0
+  }
+  pass.setBindGroup 0 (some r.data) #[]
+  r.bommies.draw pass
+  pass.«end»
+  -- (Profiling, three passes: the rock's shading, the sand, the surface.)
   let scenePass (first : Bool) (stamps : Option PassTimestampWrites) := do
-    let load : LoadOp := if first then .clear else .load
+    let loadOp : LoadOp := if first then .clear else .load
     let pass ← encoder.beginRenderPass {
       colorAttachments := #[{
         view       := some depth.scene
-        loadOp     := load
+        loadOp     := loadOp
         storeOp    := .store
         clearValue := { r := 0, g := 0, b := 0, a := 1 }
       }]
       depthStencilAttachment := some {
         view            := depth.view
-        depthLoadOp     := load
+        depthLoadOp     := .load
         depthStoreOp    := .store
         depthClearValue := some 1
       }
@@ -671,16 +698,16 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     }
     pass.setBindGroup 0 (some r.data) #[]
     return pass
-  let pass ← scenePass true (if profile then part 3 else Timing.beginsFor r.timing 0)
+  let pass ← scenePass true (if profile then part 4 else none)
   pass.setPipeline r.backdrop
   pass.draw 3 1 0 0
-  -- The bommies before the sand, which they hide much of.
-  r.bommies.draw pass
-  let pass ← if profile then do pass.«end»; scenePass false (part 4) else pure pass
+  -- The rock, shaded where its march found it.
+  r.bommies.shade pass depth.marchedData
+  let pass ← if profile then do pass.«end»; scenePass false (part 5) else pure pass
   pass.setBindGroup 0 (some r.data) #[]
   pass.setPipeline r.sand
   r.drawFloor pass count (wire := false)
-  let pass ← if profile then do pass.«end»; scenePass false (part 5) else pure pass
+  let pass ← if profile then do pass.«end»; scenePass false (part 6) else pure pass
   pass.setPipeline r.surface
   pass.setBindGroup 1 (some depth.mirrorData) #[]
   pass.setIndexBuffer r.surfaceIndices .uint32 0 (r.surfaceCount.toUInt64 * 4)
@@ -693,7 +720,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get) then
     let pass ← encoder.beginRenderPass {
       colorAttachments := #[{ view := some target, loadOp := .clear, storeOp := .store }]
-      timestampWrites := if profile then Timing.beginsFor r.timing 6 else none
+      timestampWrites := if profile then Timing.beginsFor r.timing 7 else none
     }
     pass.setBindGroup 0 (some r.data) #[]
     pass.setBindGroup 1 (some data) #[]
@@ -702,7 +729,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     pass.«end»
     let pass ← encoder.beginRenderPass {
       colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]
-      timestampWrites := if profile then Timing.endsFor r.timing 6 else none
+      timestampWrites := if profile then Timing.endsFor r.timing 7 else none
     }
     pass.setBindGroup 0 (some r.data) #[]
     pass.setBindGroup 1 (some blendData) #[]
@@ -718,7 +745,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       depthStoreOp    := .discard
       depthClearValue := some 1
     }
-    timestampWrites := if profile then Timing.beginsFor r.timing 7 else none
+    timestampWrites := if profile then Timing.beginsFor r.timing 8 else none
   }
   pass.setBindGroup 0 (some r.data) #[]
   if app.overlays.wireframe then
@@ -737,7 +764,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       depthStoreOp    := .discard
       depthClearValue := some 1
     }
-    timestampWrites := Timing.endsFor r.timing (if profile then 7 else 0)
+    timestampWrites := Timing.endsFor r.timing (if profile then 8 else 0)
   }
   pass.setBindGroup 0 (some r.data) #[]
   pass.setBindGroup 1 (some depth.resolve) #[]

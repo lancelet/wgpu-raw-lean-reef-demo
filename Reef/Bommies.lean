@@ -182,14 +182,24 @@ structure ReefBaker where
   vertexLayout : BindGroupLayout
   faceLayout   : BindGroupLayout
   countLayout  : BindGroupLayout
+  /-- The march (`fs`, into the found targets, `marchedFormats`) and the
+  shading (`fsShade`, a full-screen pass reading them, by
+  `shadeLayout`'s bind group). -/
   drawPipe   : RenderPipeline
   drawLayout : BindGroupLayout
+  shadePipe   : RenderPipeline
+  shadeLayout : BindGroupLayout
   /-- The rock's bands' noise (shaders/rock.wgsl), baked once, and its
   sampler (repeating, filtered). -/
   bands        : TextureView
   bandsSampler : Sampler
   /-- The reef's field read between its points (clamped at its box). -/
   fieldSampler : Sampler
+
+/-- The formats of what the rock's march finds a pixel (`Marched`,
+shaders/bommie.wgsl): its normal and sky; its distance, and its finer
+bands' height and shadow, packed. -/
+def marchedFormats : Array TextureFormat := #[.rgba16Float, .rg32Uint]
 
 def ReefBaker.create (device : Device) (shared : String)
     (frameLayout : BindGroupLayout) (format depthFormat : TextureFormat) : IO ReefBaker := do
@@ -202,9 +212,7 @@ def ReefBaker.create (device : Device) (shared : String)
     { binding := n, visibility := .compute, buffer := { type := .readOnlyStorage } }
   let writeEntry (n : UInt32) : BindGroupLayoutEntry :=
     { binding := n, visibility := .compute, buffer := { type := .storage } }
-  let fieldWrite : BindGroupLayoutEntry :=
-    { binding := 2, visibility := .compute
-      storageTexture := { access := .writeOnly, format := .rgba16Float, viewDimension := .«3d» } }
+  let fieldWrite : BindGroupLayoutEntry := writeEntry 2
   let fieldRead : BindGroupLayoutEntry :=
     { binding := 3, visibility := .compute
       texture := { sampleType := .unfilterableFloat, viewDimension := .«3d» } }
@@ -269,19 +277,39 @@ def ReefBaker.create (device : Device) (shared : String)
       { binding := 7, visibility := .fragment, sampler := { type := .filtering } }]
   }
   let drawModule ← createShader device "bommies" (shared ++ Shaders.bommie)
+  let shadeLayout ← device.createBindGroupLayout {
+    label := "bommies marched"
+    entries := #[
+      { binding := 0, visibility := .fragment,
+        texture := { sampleType := .unfilterableFloat, viewDimension := .«2d» } },
+      { binding := 1, visibility := .fragment,
+        texture := { sampleType := .uint, viewDimension := .«2d» } }] }
+  let pipeLayout ← device.createPipelineLayout {
+    label := "bommies", bindGroupLayouts := #[frameLayout, drawLayout, shadeLayout] }
   let drawPipe ← device.createRenderPipeline {
     label    := "bommies"
     layout   := some (← device.createPipelineLayout {
       label := "bommies", bindGroupLayouts := #[frameLayout, drawLayout] })
     vertex   := { module := drawModule, entryPoint := some "vs" }
     fragment := some {
-      module := drawModule, entryPoint := some "fs", targets := #[{ format := format }] }
+      module := drawModule, entryPoint := some "fs"
+      targets := marchedFormats.map fun f => { format := f } }
     primitive := { topology := .triangleList, cullMode := .back }
     depthStencil := some {
       format := depthFormat, depthWriteEnabled := .true, depthCompare := .less }
   }
+  let shadePipe ← device.createRenderPipeline {
+    label    := "bommies shaded"
+    layout   := some pipeLayout
+    vertex   := { module := drawModule, entryPoint := some "vsShade" }
+    fragment := some {
+      module := drawModule, entryPoint := some "fsShade", targets := #[{ format := format }] }
+    depthStencil := some {
+      format := depthFormat, depthWriteEnabled := .false, depthCompare := .always }
+  }
   return { fieldPipe, vertexPipe, facePipe, countPipe, fieldLayout, vertexLayout,
-           faceLayout, countLayout, drawPipe, drawLayout, bands, bandsSampler,
+           faceLayout, countLayout, drawPipe, drawLayout, shadePipe, shadeLayout,
+           bands, bandsSampler,
            fieldSampler := ← device.createSampler (some {
              label := "reef field", magFilter := .linear, minFilter := .linear }) }
 
@@ -300,6 +328,9 @@ structure ReefLevel where
   uniform  : Buffer
   field    : Texture
   fieldView : TextureView
+  /-- The field as baked, half floats two to a word, before its copy
+  into `field`. -/
+  fieldBaked : Buffer
   vertices : Buffer
   indices  : Buffer
   counts   : Buffer
@@ -317,14 +348,18 @@ def ReefLevel.create (device : Device) (baker : ReefBaker) (detail : Tile) (blob
     (maxVertices maxIndices : Nat) (cellIndex : Buffer) (parents : Array TextureView) :
     IO ReefLevel := do
   let (nx, ny, nz) := dims
+  -- (Its rows copied whole into the texture: a multiple of 256 bytes.)
+  unless nx % 128 == 0 do
+    throw (IO.userError s!"{label}: the field's rows, {nx} points, not a multiple of 128")
   let uniform ← createBuffer device s!"{label} bake" .uniform (ByteArray.mk (Array.replicate 64 0))
   let field ← device.createTexture {
     label := s!"{label} field", dimension := .«3d»
-    usage := .storageBinding ||| .textureBinding
+    usage := .copyDst ||| .textureBinding
     size := { width := nx.toUInt32, height := ny.toUInt32, depthOrArrayLayers := nz.toUInt32 }
-    format := .rgba16Float
+    format := .r16Float
   }
   let fieldView ← field.createView none
+  let fieldBaked ← storageBuffer device s!"{label} field baked" (nx * ny * nz * 2) .copySrc
   let vertices ← storageBuffer device s!"{label} vertices" (maxVertices * 32)
   let indices ← storageBuffer device s!"{label} indices" (maxIndices * 4) .index
   let counts ← storageBuffer device s!"{label} counts" 8
@@ -334,7 +369,7 @@ def ReefLevel.create (device : Device) (baker : ReefBaker) (detail : Tile) (blob
     device.createBindGroup { label, layout, entries }
   let fieldData ← group baker.fieldLayout
     #[{ binding := 0, buffer := some uniform }, { binding := 1, buffer := some blobs },
-      { binding := 2, textureView := some fieldView },
+      { binding := 2, buffer := some fieldBaked },
       { binding := 9, textureView := some baker.bands },
       { binding := 10, sampler := some baker.bandsSampler }]
   let vertexData ← group baker.vertexLayout
@@ -363,7 +398,7 @@ def ReefLevel.create (device : Device) (baker : ReefBaker) (detail : Tile) (blob
       { binding := 6, sampler := some baker.bandsSampler },
       { binding := 7, sampler := some baker.fieldSampler }]
   return { origin := ← IO.mkRef origin, cell, dims, maxVertices, maxIndices, uniform,
-           field, fieldView, vertices, indices, counts, args, lod,
+           field, fieldView, fieldBaked, vertices, indices, counts, args, lod,
            fieldData, vertexData, faceData, countData, drawData }
 
 /-- Workgroups of `size` to cover `n`. -/
@@ -391,13 +426,20 @@ written for that slab). -/
 def ReefLevel.encodeField (l : ReefLevel) (baker : ReefBaker) (encoder : CommandEncoder)
     (zCount : Nat) : IO Unit := do
   let (nx, ny, _) := l.dims
-  runPass encoder baker.fieldPipe l.fieldData (groupsFor nx 4) (groupsFor ny 4) (groupsFor zCount 4)
+  runPass encoder baker.fieldPipe l.fieldData (groupsFor (nx / 2) 4) (groupsFor ny 4)
+    (groupsFor zCount 4)
 
 /-- Encode the mesh's passes over `l`'s field: its counts cleared, its
 vertices, its faces, and the draw's arguments. -/
 def ReefLevel.encodeMesh (l : ReefLevel) (baker : ReefBaker) (encoder : CommandEncoder) :
     IO Unit := do
   let (nx, ny, nz) := l.dims
+  -- The field, baked, into its texture.
+  encoder.copyBufferToTexture
+    { buffer := l.fieldBaked
+      layout := { bytesPerRow := (nx * 2).toUInt32, rowsPerImage := ny.toUInt32 } }
+    { texture := l.field }
+    { width := nx.toUInt32, height := ny.toUInt32, depthOrArrayLayers := nz.toUInt32 }
   encoder.clearBuffer l.counts 0 8
   runPass encoder baker.vertexPipe l.vertexData
     (groupsFor (nx - 1) 4) (groupsFor (ny - 1) 4) (groupsFor (nz - 1) 4)
@@ -610,6 +652,16 @@ def Bommies.draw (b : Bommies) (pass : RenderPassEncoder) : IO Unit := do
         | some p => pure ((← p.shown.get).getD 0)
         | none => pure 0
       (level.sets.getD k b.coarse).draw b.baker pass parentSet
+
+/-- Shade the rock in `pass` (the frame's bind group set), a full-screen
+pass over what its march found, `marched`. -/
+def Bommies.shade (b : Bommies) (pass : RenderPassEncoder) (marched : BindGroup) :
+    IO Unit := do
+  pass.setPipeline b.baker.shadePipe
+  if let some data := b.coarse.drawData[0]? then
+    pass.setBindGroup 1 (some data) #[]
+  pass.setBindGroup 2 (some marched) #[]
+  pass.draw 3 1 0 0
 
 /-- The bommies as the surge sees them (`shaders/seabed.wgsl`): circles
 on the floor about their middles, a little inside their footprints:

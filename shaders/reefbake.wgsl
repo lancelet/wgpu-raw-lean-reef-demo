@@ -43,7 +43,11 @@ struct Vertex {
 // Two to a blob: centre and radius; height's share of the radius, how much
 // narrower at the base, a seed, unused.
 @group(0) @binding(1) var<storage, read> blobs : array<vec4f>;
-@group(0) @binding(2) var fieldOut : texture_storage_3d<rgba16float, write>;
+// (Written as half floats, two to a word, along x: a buffer, copied
+// into the field's texture of one channel, which a storage texture of
+// half floats cannot be everywhere. Half the size of four channels, and
+// a quarter: so fewer of the draw's reads miss its caches.)
+@group(0) @binding(2) var<storage, read_write> fieldOut : array<u32>;
 @group(0) @binding(3) var fieldIn : texture_3d<f32>;
 @group(0) @binding(4) var<storage, read_write> vertices : array<Vertex>;
 @group(0) @binding(5) var<storage, read_write> cellIndex : array<u32>;
@@ -113,11 +117,14 @@ fn fieldAt(i : vec3i) -> f32 {
 fn field(@builtin(global_invocation_id) gid : vec3u) {
   // (A slab of the grid at a time: the fine level is baked over a few
   // frames, a slab each, so that no frame takes the whole of it.)
+  // (Each invocation two points along x.)
   if (gid.z >= bake.slab.y) { return; }
-  let id = gid + vec3u(0u, 0u, bake.slab.x);
+  let id = vec3u(gid.x * 2u, gid.y, gid.z + bake.slab.x);
   if (any(id >= bake.dims)) { return; }
   let p = bake.origin + vec3f(id) * bake.cell;
-  textureStore(fieldOut, id, vec4f(sdf(p), 0.0, 0.0, 0.0));
+  let q = p + vec3f(bake.cell, 0.0, 0.0);
+  let word = (id.z * bake.dims.y + id.y) * (bake.dims.x / 2u) + gid.x;
+  fieldOut[word] = pack2x16float(vec2f(sdf(p), sdf(q)));
 }
 
 fn cellLinear(c : vec3u) -> u32 {

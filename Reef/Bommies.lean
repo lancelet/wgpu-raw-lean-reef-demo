@@ -199,7 +199,7 @@ structure ReefBaker where
 /-- The formats of what the rock's march finds a pixel (`Marched`,
 shaders/bommie.wgsl): its normal and sky; its distance, and its finer
 bands' height and shadow, packed. -/
-def marchedFormats : Array TextureFormat := #[.rgba16Float, .rg32Uint]
+def marchedFormats : Array TextureFormat := #[.rgba16Float, .rgba32Uint]
 
 def ReefBaker.create (device : Device) (shared : String)
     (frameLayout : BindGroupLayout) (format depthFormat : TextureFormat) : IO ReefBaker := do

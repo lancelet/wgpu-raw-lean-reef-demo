@@ -59,19 +59,40 @@ struct Out {
 // What the march finds at a pixel (`fs`), for its shading (`fsShade`),
 // a pass of its own after: the rock's normal and the sky the vertices
 // say it sees; the distance to it along the pixel's ray (its bits), and,
-// as two half floats, the finer bands' height there and the vertices'
-// shadow (0 where there is no rock: the target cleared). The march's
+// as half floats, the finer bands' height there and the vertices'
+// shadow, and the mass's normal (0 where there is no rock: the target
+// cleared). (The mass's normal, with the bands the field holds, is the
+// same from wherever it is seen: what the rock is made of, where sand
+// settles and growth spreads, how much sky and sun reach it, go by it.
+// The full normal, its finer bands fading in as the pixel's footprint
+// shrinks, only lights it: by it, all of those would slide over the rock
+// as the camera moved.) The march's
 // pass alone small: so that the GPU holds many of its pixels in flight,
 // hiding the waits on its reads behind each other.
 struct Marched {
   @location(0) surface : vec4f,
-  @location(1) found   : vec2u,
+  @location(1) found   : vec4u,
   // The rock's own depth, where the march found it, not the mesh's.
   @builtin(frag_depth) depth : f32,
 }
 
 @group(2) @binding(0) var marchedSurface : texture_2d<f32>;
 @group(2) @binding(1) var marchedFound : texture_2d<u32>;
+
+// A unit vector in two numbers, and back: octahedral.
+fn octEncode(n : vec3f) -> vec2f {
+  let p = n.xz / (abs(n.x) + abs(n.y) + abs(n.z));
+  if (n.y >= 0.0) { return p; }
+  return (1.0 - abs(p.yx)) * select(vec2f(-1.0), vec2f(1.0), p >= vec2f(0.0));
+}
+
+fn octDecode(e : vec2f) -> vec3f {
+  var n = vec3f(e.x, 1.0 - abs(e.x) - abs(e.y), e.y);
+  let t = max(-n.y, 0.0);
+  n.x += select(t, -t, n.x >= 0.0);
+  n.z += select(t, -t, n.z >= 0.0);
+  return normalize(n);
+}
 
 @vertex fn vs(@builtin(vertex_index) i : u32) -> Out {
   let v = vertices[i];
@@ -258,7 +279,7 @@ fn marchRock(dir : vec3f, entry : f32) -> vec2f {
   let facet = normalize(cross(dpdx(in.relative), dpdy(in.relative)));
   if (frame.reefDims.w > 0.5) {
     let n = select(facet, -facet, dot(facet, in.relative) > 0.0);
-    return Marched(vec4f(n, 1.0), vec2u(bitcast<u32>(length(in.relative)), 0u), in.position.z);
+    return Marched(vec4f(n, 1.0), vec4u(bitcast<u32>(length(in.relative)), 0u, 0u, 0u), in.position.z);
   }
   let dir = normalize(in.relative);
   let start = length(in.relative);
@@ -290,9 +311,15 @@ fn marchRock(dir : vec3f, entry : f32) -> vec2f {
   let smoothNormal = normalize(in.normal);
   let massNormal = normalize(smoothNormal - (baked - smoothNormal * dot(smoothNormal, baked)));
   let geometric = normalize(massNormal - (detail.height.yzw - massNormal * dot(massNormal, detail.height.yzw)));
+  // The normal materials go by: the mass's, and the crags', domes' and
+  // pits' of ten centimetres and more (the march's own), which are whole
+  // at any distance they show at: not the finer bands', which fade in as
+  // the camera comes near, and would move the sand and growth with it.
+  let standing = normalize(massNormal - (tall.height.yzw - massNormal * dot(massNormal, tall.height.yzw)));
   let clip = frame.viewProj * vec4f(rel, 1.0);
   return Marched(vec4f(geometric, in.ao),
-                 vec2u(bitcast<u32>(march), pack2x16float(vec2f(detail.fine, in.shadow))),
+                 vec4u(bitcast<u32>(march), pack2x16float(vec2f(detail.fine, in.shadow)),
+                       pack2x16float(octEncode(standing)), 0u),
                  clip.z / clip.w);
 }
 
@@ -321,7 +348,7 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
 // The rock shaded, once a pixel, from what its march found.
 @fragment fn fsShade(@builtin(position) position : vec4f) -> @location(0) vec4f {
   let pixel = vec2i(position.xy);
-  let found = textureLoad(marchedFound, pixel, 0).xy;
+  let found = textureLoad(marchedFound, pixel, 0);
   if (found.x == 0u) { discard; }
   let surface = textureLoad(marchedSurface, pixel, 0);
   let ndc = (position.xy / frame.screen.xy) * 2.0 - 1.0;
@@ -342,22 +369,23 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
   let fine = packed.x;
   let vertexShadow = packed.y;
   let vertexAo = surface.w;
-  let stepX = pixelStep(ndc, vec2f(1.0, 0.0), rel, geometric);
-  let stepY = pixelStep(ndc, vec2f(0.0, 1.0), rel, geometric);
+  let mass = octDecode(unpack2x16float(found.z));
+  let stepX = pixelStep(ndc, vec2f(1.0, 0.0), rel, mass);
+  let stepY = pixelStep(ndc, vec2f(0.0, 1.0), rel, mass);
   var n = geometric;
-  var w = pow(abs(geometric), vec3f(4.0));
+  var w = pow(abs(mass), vec3f(4.0));
   w = w / (w.x + w.y + w.z);
   // The detail tile's weights sharper: a plane seen slantwise stretches
   // it into streaks, so each is read only where it is nearly square on.
   // (By the smoothed normal: the mesh's own faces, seen from above,
   // are near-rectangles, and weights by them would show each one.)
-  var wd = pow(max(abs(geometric) - 0.35, vec3f(0.0)), vec3f(6.0));
+  var wd = pow(max(abs(mass) - 0.35, vec3f(0.0)), vec3f(6.0));
   wd = wd / max(wd.x + wd.y + wd.z, 1e-6);
   let near = 1.0 - smoothstep(6.0, 22.0, dist);
   // The sky the rock leaves it: per pixel near, the vertices' far off.
   var ao = vertexAo;
   if (dist < 12.0) {
-    ao = mix(rockOcclusion(world, geometric), ao, smoothstep(8.0, 12.0, dist));
+    ao = mix(rockOcclusion(world, mass), ao, smoothstep(8.0, 12.0, dist));
   }
   // Three scales of noise over the rock, a couple of metres to a few
   // centimetres: where its covers lie, and the knobs of the coral heads.
@@ -420,7 +448,7 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
   // bleached patches of dead coral, newly bare;
   // dark sponge and sea squirts in the shade;
   // and none of them where the sand blasts it.
-  let up = clamp(geometric.y, -1.0, 1.0);
+  let up = clamp(mass.y, -1.0, 1.0);
   // (Roughened by noise a hand across, not by the detail tile, whose
   // millimetres read back at this scale only as its mip levels' means.)
   let ragged = 0.35 * small + 0.25 * triplanar(world * 3.3 + 47.0, w);
@@ -523,7 +551,7 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
   // toward where it does not, so that there is no edge where it starts.)
   var shadow = vertexShadow;
   let changing = smoothstep(0.0, 0.08, min(shadow, 1.0 - shadow)) * (1.0 - smoothstep(12.0, 15.0, dist));
-  if (changing > 0.0) { shadow = mix(shadow, rockShadow(world, geometric), changing); }
+  if (changing > 0.0) { shadow = mix(shadow, rockShadow(world, mass), changing); }
   // (The banked sand lit as the floor it continues is: by the seabed's
   // map, its sky and its sun, so that the two meet without a step.)
   let floorLit = floorBed;

@@ -173,43 +173,39 @@ fn detailPlanes(p : vec3f, fx : vec3f, fy : vec3f, w : vec3f, layer : i32) -> Pl
   return r;
 }
 
-@fragment fn fs(in : Out) -> Drawn {
-  // The envelope meshes alone (an overlay): each triangle flat, lit by
-  // its own facing, at the mesh's own depth.
-  let facet = normalize(cross(dpdx(in.relative), dpdy(in.relative)));
-  if (frame.reefDims.w > 0.5) {
-    let n = select(facet, -facet, dot(facet, in.relative) > 0.0);
-    let lit = 0.25 + 0.6 * max(dot(n, frame.sun.xyz), 0.0) + 0.15 * max(n.y, 0.0);
-    let tint = vec3f(0.85, 0.62, 0.42) * lit;
-    return Drawn(vec4f(tint, 1.0), in.position.z);
-  }
+// The march: along `dir` from `entry` metres from the eye (where the ray
+// enters the mesh's shell); the distance to the rock, and whether it was
+// found.
+fn marchRock(dir : vec3f, entry : f32) -> vec2f {
   // The march: in from the mass's mesh (inflated to hold the rock), along
   // the view, to where the mass less its detail is first under the pixel's
   // footprint, the detail's bands each fading in from two footprints to
   // five. Missing it (the mesh's shell held only air there), the pixel is
   // not the rock's.
-  let dir = normalize(in.relative);
-  let start = length(in.relative);
   // Through the mesh's shell, until the ray is out of it again (the
   // mass's field more than the shell's inflation away: the mesh is that
   // level of it): each step the rock's distance (the detail's taller bands
   // with the mass), but at least a few millimetres; where a step crosses
   // into the rock, the crossing found between its two ends. However the
   // ray grazes the rock, it goes on until it is out.
-  var march = start;
+  var march = entry;
   var hit = false;
   var before = march;
   var hBefore = 1.0;
-  for (var k = 0; k < 32; k++) {
+  // (The closest the ray has come to the rock, and where.)
+  var closest = 1e5;
+  var closestAt = march;
+  var exited = false;
+  for (var k = 0; k < 40; k++) {
     let p = toWorld(dir * march);
     let footprint = march * frame.camera.w;
     let mass = massAt(p);
-    if (k > 0 && mass > reefShell + 0.01) { break; }
+    if (march > entry && mass > reefShell + 0.01) { exited = true; break; }
     let h = mass - rockDisplacement(p, footprint, 2.0, 5.0, bakedBands, bakedBands + 3).height.x;
     if (h < 0.5 * footprint) {
       // Crossed (or at it): the crossing, between the last two points,
       // by two steps of the secant, keeping it bracketed.
-      if (k > 0 && h < 0.0) {
+      if (march > entry && h < 0.0) {
         var a = before;
         var ha = hBefore;
         var b = march;
@@ -225,13 +221,41 @@ fn detailPlanes(p : vec3f, fx : vec3f, fy : vec3f, w : vec3f, layer : i32) -> Pl
       hit = true;
       break;
     }
+    if (h < closest) { closest = h; closestAt = march; }
     before = march;
     hBefore = h;
     // (Bold steps: the field is no true distance, changing more slowly
     // than one, so a step of what it says is too timid; a crossing
     // overstepped is found again between the steps' ends.)
-    march += max(h * 1.6, max(footprint, 0.004));
+    // (And the least step grows as the march goes on: a ray skimming the
+    // rock, its distance tiny all along, still gets through.)
+    march += max(h * 1.6, max(footprint, 0.004 + 0.002 * f32(k)));
   }
+  // A ray out of steps without leaving the shell has skimmed the rock: if
+  // it came within a centimetre or two, it is the rock's, where it came
+  // closest (its silhouette), not a crack to what is behind.
+  if (!hit && !exited && closest < 0.015 + 2.0 * closestAt * frame.camera.w) {
+    march = closestAt;
+    hit = true;
+  }
+  return vec2f(march, select(0.0, 1.0, hit));
+}
+
+@fragment fn fs(in : Out) -> Drawn {
+  // The envelope meshes alone (an overlay): each triangle flat, lit by
+  // its own facing, at the mesh's own depth.
+  let facet = normalize(cross(dpdx(in.relative), dpdy(in.relative)));
+  if (frame.reefDims.w > 0.5) {
+    let n = select(facet, -facet, dot(facet, in.relative) > 0.0);
+    let lit = 0.25 + 0.6 * max(dot(n, frame.sun.xyz), 0.0) + 0.15 * max(n.y, 0.0);
+    let tint = vec3f(0.85, 0.62, 0.42) * lit;
+    return Drawn(vec4f(tint, 1.0), in.position.z);
+  }
+  let dir = normalize(in.relative);
+  let start = length(in.relative);
+  let found = marchRock(dir, start);
+  var march = found.x;
+  let hit = found.y > 0.5;
   // The finer bands, a few millimetres at most, are not marched: at the
   // crossing the march found (with the taller three), they are evaluated
   // once, and the point moved along the ray by what they lift or sink the

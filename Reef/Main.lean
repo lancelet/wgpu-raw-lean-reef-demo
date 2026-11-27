@@ -296,7 +296,7 @@ def start (options : Options) (wgpu : Instance) (adapter : Adapter)
     configure window surface device format viewFormat alpha
   let initial := options.initial width height
   let renderer ← Renderer.create device viewFormat initial.floorMesh
-    initial.ripples initial.grains initial.water initial.sun timestamps
+    initial.ripples initial.grains initial.water initial.sun timestamps options.profile
   let app ← IO.mkRef initial
   let reconfigure := do
     let (width, height) ←
@@ -342,7 +342,7 @@ def start (options : Options) (wgpu : Instance) (adapter : Adapter)
     | some status =>
       throw (IO.userError s!"no texture to draw in: {repr status}")
     let (next, text) := (← stats.get).frame (← IO.monoNanosNow) (← busy.get)
-      passes (← renderer.gpuTimes)
+      renderer.passNames (← renderer.gpuTimes)
     stats.set next
     if let some text := text then summary.set text
     let shown ← app.get
@@ -358,7 +358,7 @@ end Reef
 
 open Reef in
 /-- The demo: `reef [--frames N] [--windowed] [--headless] [--screenshot FILE]
-[--camera X,Y,Z,YAW,PITCH] [--wireframe on|off] [--grid on|off]
+[--camera X,Y,Z,YAW,PITCH] [--wireframe on|off] [--grid on|off] [--profile]
 [--sun AZIMUTH,ELEVATION] [--relief FACTOR] [--ripples FACTOR]
 [--waves DEGREES] [--wind SPEED] [--depth METRES] [--tile FILE]
 [--grain-tile FILE] [--caustic-tile FILE]`. -/

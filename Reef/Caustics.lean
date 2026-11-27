@@ -1,6 +1,7 @@
 import Reef.App
 import Reef.Floor
 import Reef.Tile
+import Reef.Timing
 
 /-!
 # The caustics
@@ -65,13 +66,23 @@ def addBlend : BlendState := {
 three fields' spectra and transforms, their uniforms written first (on
 `queue`, before the encoder's commands are submitted). -/
 def Caustics.evolve (c : Caustics) (queue : Queue) (encoder : CommandEncoder)
-    (time : Float) : IO Unit := do
+    (time : Float) (timing : Option Timing := none) (slot : Option Nat := none) :
+    IO Unit := do
   let n := c.points
   for component in [0:3] do
     if let some (uniform, _) := c.seas[component]? then
       queue.writeBuffer uniform 0 (seaBytes c.water time component)
-  for (_, data) in c.seas do
-    let pass ← encoder.beginComputePass none
+  -- (Timed, if asked, as one span: the first pass's beginning to the
+  -- last's end.)
+  let last := c.seas.size - 1
+  for h : i in [0:c.seas.size] do
+    let (_, data) := c.seas[i]
+    let timestampWrites := slot.bind fun slot =>
+      if last == 0 then Timing.writesFor timing slot
+      else if i == 0 then Timing.beginsFor timing slot
+      else if i == last then Timing.endsFor timing slot
+      else none
+    let pass ← encoder.beginComputePass (some { timestampWrites })
     pass.setBindGroup 0 (some data) #[]
     pass.setPipeline c.spectrum
     pass.dispatchWorkgroups (n / 16).toUInt32 (n / 16).toUInt32 1

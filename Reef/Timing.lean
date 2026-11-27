@@ -106,11 +106,17 @@ def Timing.collect (t : Timing) (n : Nat) : IO Unit := do
   let _ ← buffer.mapAsync .read 0 size .allowSpontaneous fun status _ => do
     if status matches .ok .success then
       let bytes ← buffer.readMapped 0 size
+      -- (Each pass's time from its beginning, or from the end of the
+      -- passes before it if later: a GPU stamps a pass's beginning as it
+      -- takes it up, which may be long before the work before it is done,
+      -- the passes' stages overlapping; their ends come in order.)
       let mut times := #[]
+      let mut before := 0
       for j in [0:t.passes] do
-        let begun := readU64 bytes (16 * j)
+        let begun := max (readU64 bytes (16 * j)) before
         let ended := readU64 bytes (16 * j + 8)
         times := times.push (if ended ≥ begun then ended - begun else 0)
+        before := max before ended
       t.latest.set (some times)
       buffer.unmap
     t.busy.modify (·.set! i false)

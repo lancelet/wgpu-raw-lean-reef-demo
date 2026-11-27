@@ -145,8 +145,10 @@ structure Renderer where
   depth    : IO.Ref (Option Depth)
   /-- The text over it all. -/
   overlay  : Overlay
-  /-- The frame's time on the GPU, if the device can stamp it. -/
+  /-- The frame's time on the GPU, if the device can stamp it; and
+whether each of its parts is timed (`passes`). -/
   timing   : Option Timing
+  profile  : Bool
   /-- Frames drawn, for the timing's ring. -/
   frames   : IO.Ref Nat
 
@@ -260,15 +262,23 @@ def pipeline (device : Device) (label : String) (layout : PipelineLayout)
     }
   }
 
-/-- What is timed, in order: the one pass, the frame. -/
-def passes : Array String := #["frame"]
+/-- What is timed, in order: the frame, as one span from the scene's
+pass to the last; or, profiling, each part of it alone, the scene's pass
+split in three (which costs a little: the scene stored and loaded again
+between them). -/
+def passes (profile : Bool) : Array String :=
+  if profile then
+    #["caustics", "snow", "mirror", "rock", "sand", "surface", "shafts", "resolve"]
+  else #["frame"]
 
 /-- A renderer drawing into targets of `format`, the floor `floor`, its
 ripples `ripples` and its grains `grains` (baked here), under `water`
-(its caustics baked here too); timing its passes if `timestamps`. -/
+(its caustics baked here too); timing its passes if `timestamps`, each
+part alone if `profile`. -/
 def Renderer.create (device : Device) (format : TextureFormat)
     (floor : Floor) (ripples : Ripples) (grains : Grains) (water : Water)
-    (sun : Sun) (timestamps : Bool := false) : IO Renderer := do
+    (sun : Sun) (timestamps : Bool := false) (profile : Bool := false) :
+    IO Renderer := do
   -- One layout for every pipeline here: the frame's uniforms, the floor's
   -- nodes, and the tiles, so that one bind group serves them all (a
   -- pipeline's own layout is exclusive to it).
@@ -470,7 +480,8 @@ def Renderer.create (device : Device) (format : TextureFormat)
     drawn   := ← IO.mkRef 0
     depth   := ← IO.mkRef none
     overlay := ← Overlay.create device format depthFormat
-    timing  := ← Timing.create device timestamps passes.size
+    timing  := ← Timing.create device timestamps (passes profile).size
+    profile
     frames  := ← IO.mkRef 0
     lastTime := ← IO.mkRef 0
     seabedBaked := ← IO.mkRef false
@@ -609,12 +620,16 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   -- The sea at this moment, for the surface: the same moment the
   -- caustics' loop is at.
   let loop := app.water.loop
+  -- (Profiling, each part's stamps: `passes`.)
+  let profile := r.profile
+  let part (i : Nat) := if profile then Timing.writesFor r.timing i else none
   r.caustics.evolve r.queue encoder (app.time - (app.time / loop).floor * loop)
+    r.timing (if profile then some 0 else none)
   -- The snow, a step on.
   let last ← r.lastTime.get
   r.lastTime.set app.time
   r.snow.step r.queue encoder r.data (min 0.1 (max 0 (app.time - last)))
-    app.water.snowReach app.time
+    app.water.snowReach app.time (part 1)
   -- The bommies' fine level, about the eye.
   r.bommies.update r.queue encoder eye
   -- The seabed's map, once.
@@ -628,6 +643,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     depthStencilAttachment := some {
       view := depth.mirrorDepth, depthLoadOp := .clear, depthStoreOp := .discard
       depthClearValue := some 1 }
+    timestampWrites := part 2
   }
   pass.setBindGroup 0 (some r.mirrorData) #[]
   pass.setPipeline r.sand
@@ -635,29 +651,36 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The scene, in light: the water behind, the sand, the surface; its
   -- depth kept.
-  let pass ← encoder.beginRenderPass {
-    colorAttachments := #[{
-      view       := some depth.scene
-      loadOp     := .clear
-      storeOp    := .store
-      clearValue := { r := 0, g := 0, b := 0, a := 1 }
-    }]
-    depthStencilAttachment := some {
-      view            := depth.view
-      depthLoadOp     := .clear
-      depthStoreOp    := .store
-      depthClearValue := some 1
+  -- (Profiling, three passes: the rock, the sand, the surface.)
+  let scenePass (first : Bool) (stamps : Option PassTimestampWrites) := do
+    let load : LoadOp := if first then .clear else .load
+    let pass ← encoder.beginRenderPass {
+      colorAttachments := #[{
+        view       := some depth.scene
+        loadOp     := load
+        storeOp    := .store
+        clearValue := { r := 0, g := 0, b := 0, a := 1 }
+      }]
+      depthStencilAttachment := some {
+        view            := depth.view
+        depthLoadOp     := load
+        depthStoreOp    := .store
+        depthClearValue := some 1
+      }
+      timestampWrites := stamps
     }
-    timestampWrites := Timing.beginsFor r.timing 0
-  }
-  pass.setBindGroup 0 (some r.data) #[]
+    pass.setBindGroup 0 (some r.data) #[]
+    return pass
+  let pass ← scenePass true (if profile then part 3 else Timing.beginsFor r.timing 0)
   pass.setPipeline r.backdrop
   pass.draw 3 1 0 0
   -- The bommies before the sand, which they hide much of.
   r.bommies.draw pass
+  let pass ← if profile then do pass.«end»; scenePass false (part 4) else pure pass
   pass.setBindGroup 0 (some r.data) #[]
   pass.setPipeline r.sand
   r.drawFloor pass count (wire := false)
+  let pass ← if profile then do pass.«end»; scenePass false (part 5) else pure pass
   pass.setPipeline r.surface
   pass.setBindGroup 1 (some depth.mirrorData) #[]
   pass.setIndexBuffer r.surfaceIndices .uint32 0 (r.surfaceCount.toUInt64 * 4)
@@ -670,6 +693,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get) then
     let pass ← encoder.beginRenderPass {
       colorAttachments := #[{ view := some target, loadOp := .clear, storeOp := .store }]
+      timestampWrites := if profile then Timing.beginsFor r.timing 6 else none
     }
     pass.setBindGroup 0 (some r.data) #[]
     pass.setBindGroup 1 (some data) #[]
@@ -678,6 +702,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     pass.«end»
     let pass ← encoder.beginRenderPass {
       colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]
+      timestampWrites := if profile then Timing.endsFor r.timing 6 else none
     }
     pass.setBindGroup 0 (some r.data) #[]
     pass.setBindGroup 1 (some blendData) #[]
@@ -693,6 +718,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       depthStoreOp    := .discard
       depthClearValue := some 1
     }
+    timestampWrites := if profile then Timing.beginsFor r.timing 7 else none
   }
   pass.setBindGroup 0 (some r.data) #[]
   if app.overlays.wireframe then
@@ -711,7 +737,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       depthStoreOp    := .discard
       depthClearValue := some 1
     }
-    timestampWrites := Timing.endsFor r.timing 0
+    timestampWrites := Timing.endsFor r.timing (if profile then 7 else 0)
   }
   pass.setBindGroup 0 (some r.data) #[]
   pass.setBindGroup 1 (some depth.resolve) #[]
@@ -726,6 +752,9 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   if timed then
     if let some t := r.timing then t.collect n
   r.frames.set (n + 1)
+
+/-- The names of the passes `gpuTimes` times. -/
+def Renderer.passNames (r : Renderer) : Array String := passes r.profile
 
 /-- The latest frame's passes' times on the GPU, in nanoseconds, if any. -/
 def Renderer.gpuTimes (r : Renderer) : IO (Option (Array Nat)) :=

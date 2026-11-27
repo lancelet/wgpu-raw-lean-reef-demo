@@ -34,6 +34,8 @@ structure Options where
   /-- Whether the bommies' envelope meshes show in place of the rock. -/
   envelope   : Option Bool := none
   grid       : Option Bool := none
+  /-- Each part of the frame timed alone on the GPU, not the whole. -/
+  profile    : Bool := false
   /-- The window's size, in pixels, if said: for a screenshot or a timing
   at the size of the screen. -/
   size       : Option (Nat × Nat) := none
@@ -60,7 +62,7 @@ structure Options where
 /-- How to run the demo. -/
 def usage : String :=
   "usage: reef [--frames N] [--windowed] [--headless] [--screenshot FILE] \
-    [--camera X,Y,Z,YAW,PITCH] [--wireframe on|off] [--grid on|off] [--envelope on|off] \
+    [--camera X,Y,Z,YAW,PITCH] [--wireframe on|off] [--grid on|off] [--envelope on|off] [--profile] \
     [--size WIDTHxHEIGHT] [--sun AZIMUTH,ELEVATION] [--relief FACTOR] [--ripples FACTOR] \
     [--waves DEGREES] [--wind SPEED] [--depth METRES] [--tile FILE] \
     [--grain-tile FILE] [--caustic-tile FILE]"
@@ -88,6 +90,8 @@ def Options.parse : List String → Except String Options
     return { ← Options.parse rest with frames }
   | "--headless" :: rest => do
     return { ← Options.parse rest with headless := true }
+  | "--profile" :: rest => do
+    return { ← Options.parse rest with profile := true }
   | "--windowed" :: rest => do
     return { ← Options.parse rest with windowed := true }
   | "--screenshot" :: file :: rest => do

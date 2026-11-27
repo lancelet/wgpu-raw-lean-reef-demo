@@ -193,7 +193,13 @@ fn swellDriftAt(xz : vec2f, t : f32) -> vec2f {
 // draws the rays together, under a crest, or apart, in a trough: a few
 // percent at the floor's depth).
 fn swellBending(xz : vec2f, t : f32, fall : f32) -> vec3f {
-  let s = swellAt(xz, t);
+  return swellBendingOf(swellAt(xz, t), fall);
+}
+
+// The same, of the swell `s` already found there (`swellAt`: its four
+// waves' sines and cosines are the dearest of the light's sums; a pixel
+// wants them once).
+fn swellBendingOf(s : Swell, fall : f32) -> vec3f {
   let bend = 1.0 - 1.0 / 1.333;
   let shift = s.slope * bend * fall;
   let focus = 1.0 / max(1.0 - s.curvature * bend * fall, 0.5);

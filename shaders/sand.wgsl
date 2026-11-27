@@ -241,12 +241,13 @@ fn morph(dist : f32, level : f32) -> f32 {
   // the swell has carried the chop there from: the caustics slide with
   // each wave.
   var onSurface = world.xz + sun.xz * toSurface;
+  let swell = swellAt(onSurface, frame.screen.z);
   // What floats there shades the floor under it, softly by the sun's
   // width over the depth; and the clouds overhead, a kilometre up.
   // (Near only: past a dozen metres the shadows are lost in the water.)
   var floating = 0.0;
   if (dist < 12.0) {
-    floating = debrisAt(onSurface, swellDriftAt(onSurface, frame.screen.z), frame.screen.z,
+    floating = debrisAt(onSurface, swell.offset, frame.screen.z,
                         0.004 + toSurface * 0.0093).x;
   }
   let shaded = (1.0 - 0.85 * floating) * cloudShade(world, frame.screen.z);
@@ -254,8 +255,8 @@ fn morph(dist : f32, level : f32) -> f32 {
   // swell's own tilt and curvature bend and gather the light on its way
   // down: a shift of the pattern, and a few percent of brightness, a
   // slow pulse in time with the heave.
-  let bending = swellBending(onSurface, frame.screen.z, toSurface);
-  onSurface -= swellDriftAt(onSurface, frame.screen.z) + bending.xy;
+  let bending = swellBendingOf(swell, toSurface);
+  onSurface -= swell.offset + bending.xy;
   // The caustics' loop at this moment: the layer, and the next, blended;
   // blurred at least by the sun's own width, half a degree of sky, over
   // the water the light has come down through.

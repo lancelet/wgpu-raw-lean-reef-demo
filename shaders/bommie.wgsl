@@ -590,8 +590,16 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
   let t = frame.screen.z;
   let toSurface = max(frame.water.x - world.y, 0.0) / max(sun.y, 0.1);
   var onSurface = world.xz + sun.xz * toSurface;
-  let bending = swellBending(onSurface, t, toSurface);
-  onSurface -= swellDriftAt(onSurface, t) + bending.xy;
+  // (The swell found once, its four waves' sines and cosines the dearest
+  // of the light's sums. What floats taken where the sand takes it, so
+  // the two meet in the same shade; and, as there, near only.)
+  let swell = swellAt(onSurface, t);
+  var floating = 0.0;
+  if (dist < 12.0) {
+    floating = debrisAt(onSurface, swell.offset, t, 0.004 + toSurface * 0.0093).x;
+  }
+  let bending = swellBendingOf(swell, toSurface);
+  onSurface -= swell.offset + bending.xy;
   let moments = frame.caustic.z;
   let moment = fract(t / frame.caustic.y) * moments;
   let layer = i32(floor(moment));
@@ -604,7 +612,6 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
   let focus = mix(vec3f(1.0), gathered, frame.water.y) * bending.z;
   // (The sun's light is the floor's: above it, less water has taken it.)
   let down = exp(frame.extinct.rgb * max(world.y, 0.0) / max(sun.y, 0.1));
-  let floating = debrisAt(onSurface, swellDriftAt(onSurface, t), t, 0.004 + toSurface * 0.0093).x;
   // (Marched where the vertices' shadow changes, and blended into theirs
   // toward where it does not, so that there is no edge where it starts.)
   var shadow = vertexShadow;

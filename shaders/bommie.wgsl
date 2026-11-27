@@ -220,6 +220,39 @@ fn detailPlanes(p : vec3f, fx : vec3f, fy : vec3f, w : vec3f, layer : i32) -> Pl
 // The march: along `dir` from `entry` metres from the eye (where the ray
 // enters the mesh's shell); the distance to the rock, and whether it was
 // found.
+// The rock's distance at `p` as the march takes it, its pixel's footprint
+// `footprint`: the mass less the bands after the field's (`bakedBands`:
+// crags of 4.6 and 9.2 a metre, pits of 7), each fading in from two
+// footprints to five and from a quarter footprint tall to half
+// (`rockDisplacement`'s weights), heights alone. Written out for these
+// three, its arithmetic the least (and the mass, apart): the march is bound by it. Far from
+// the rock (more than the bands can lift it by, and a little), the mass
+// less that most is near enough, and none of them is read.
+fn marchDistance(p : vec3f, footprint : f32) -> vec2f {
+  let mass = massAt(p);
+  if (mass > 0.06) { return vec2f(mass - 0.045, mass); }
+  let inv = 1.0 / footprint;
+  // (Each band's weight: by its length, from 2 footprints to 5; by its
+  // height, from a quarter footprint to a half.)
+  let l = clamp((vec3f(1.0 / 4.6, 1.0 / 9.2, 1.0 / 7.0) * inv - 2.0) * (1.0 / 3.0), vec3f(0.0), vec3f(1.0));
+  let a = clamp((vec3f(0.03, 0.014, 0.012) * inv - 0.25) * 4.0, vec3f(0.0), vec3f(1.0));
+  let w = l * l * (3.0 - 2.0 * l) * a * a * (3.0 - 2.0 * a) * vec3f(0.03, 0.014, 0.012);
+  var lift = 0.0;
+  if (w.x > 0.0) {
+    let k = 1.0 - abs(bandNoise(p * 4.6 + vec3f(7.0, 13.0, 3.0) * 4.0).x);
+    lift += w.x * k * k;
+  }
+  if (w.y > 0.0) {
+    let k = 1.0 - abs(bandNoise(p * 9.2 + vec3f(7.0, 13.0, 3.0) * 5.0).x);
+    lift += w.y * k * k;
+  }
+  if (w.z > 0.0) {
+    let t = clamp((bandNoise(p * 7.0 + vec3f(7.0, 13.0, 3.0) * 6.0).x - 0.35) * 2.5, 0.0, 1.0);
+    lift -= w.z * t * t * (3.0 - 2.0 * t);
+  }
+  return vec2f(mass - lift, mass);
+}
+
 fn marchRock(dir : vec3f, entry : f32) -> vec2f {
   // The march: in from the mass's mesh (inflated to hold the rock), along
   // the view, to where the mass less its detail is first under the pixel's
@@ -243,9 +276,9 @@ fn marchRock(dir : vec3f, entry : f32) -> vec2f {
   for (var k = 0; k < 40; k++) {
     let p = toWorld(dir * march);
     let footprint = march * frame.camera.w;
-    let mass = massAt(p);
-    if (march > entry && mass > reefShell + 0.01) { exited = true; break; }
-    let h = mass - rockDisplacement(p, footprint, 2.0, 5.0, bakedBands, bakedBands + 3).height.x;
+    let found = marchDistance(p, footprint);
+    let h = found.x;
+    if (march > entry && found.y > reefShell + 0.01) { exited = true; break; }
     if (h < 0.5 * footprint) {
       // Crossed (or at it): the crossing, between the last two points,
       // by two steps of the secant, keeping it bracketed.
@@ -257,7 +290,7 @@ fn marchRock(dir : vec3f, entry : f32) -> vec2f {
         for (var r = 0; r < 2; r++) {
           let m = a + (b - a) * ha / max(ha - hb, 1e-6);
           let q = toWorld(dir * m);
-          let hm = massAt(q) - rockDisplacement(q, m * frame.camera.w, 2.0, 5.0, bakedBands, bakedBands + 3).height.x;
+          let hm = marchDistance(q, m * frame.camera.w).x;
           if (hm > 0.0) { a = m; ha = hm; } else { b = m; hb = hm; }
         }
         march = a + (b - a) * ha / max(ha - hb, 1e-6);

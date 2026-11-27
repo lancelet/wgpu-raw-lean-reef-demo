@@ -651,6 +651,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     r.seabedBaked.set true
   -- The reflection, first: the sand as the surface mirrors it.
   let pass ← encoder.beginRenderPass {
+    label := "mirror"
     colorAttachments := #[{ view := some depth.mirror, loadOp := .clear,
                             storeOp := .store, clearValue := { r := 0, g := 0, b := 0, a := 0 } }]
     depthStencilAttachment := some {
@@ -667,6 +668,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   -- The rock's march, first: what it finds at each pixel, and its depth,
   -- which the scene's pass goes on with.
   let pass ← encoder.beginRenderPass {
+    label := "rock march"
     colorAttachments := depth.marched.map fun view =>
       { view := some view, loadOp := .clear, storeOp := .store
         clearValue := { r := 0, g := 0, b := 0, a := 0 } }
@@ -682,6 +684,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   let scenePass (first : Bool) (stamps : Option PassTimestampWrites) := do
     let loadOp : LoadOp := if first then .clear else .load
     let pass ← encoder.beginRenderPass {
+      label := "scene"
       colorAttachments := #[{
         view       := some depth.scene
         loadOp     := loadOp
@@ -719,6 +722,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   if let (some data, some target, some blendData) :=
       (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get) then
     let pass ← encoder.beginRenderPass {
+      label := "shafts"
       colorAttachments := #[{ view := some target, loadOp := .clear, storeOp := .store }]
       timestampWrites := if profile then Timing.beginsFor r.timing 7 else none
     }
@@ -728,6 +732,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     pass.draw 3 1 0 0
     pass.«end»
     let pass ← encoder.beginRenderPass {
+      label := "shafts blended"
       colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]
       timestampWrites := if profile then Timing.endsFor r.timing 7 else none
     }
@@ -738,6 +743,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     pass.«end»
   -- The development overlays, in light too, against the scene's depth.
   let pass ← encoder.beginRenderPass {
+    label := "overlays"
     colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]
     depthStencilAttachment := some {
       view            := depth.view
@@ -757,6 +763,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The light made colour, into the target; the text over that.
   let pass ← encoder.beginRenderPass {
+    label := "resolve"
     colorAttachments := #[{ view := some view, loadOp := .clear, storeOp := .store }]
     depthStencilAttachment := some {
       view            := depth.view

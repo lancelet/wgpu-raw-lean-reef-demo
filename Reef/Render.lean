@@ -1,6 +1,7 @@
 import Reef.App
 import Reef.Floor
 import Reef.Overlay
+import Reef.Bommies
 import Reef.Caustics
 import Reef.Snow
 import Reef.Grains
@@ -77,6 +78,10 @@ structure Depth where
   mirror      : TextureView
   mirrorDepth : TextureView
   mirrorData  : BindGroup
+  /-- What the rock's march finds, a pixel (`Reef.marchedFormats`), and
+  the bind group its shading reads them by. -/
+  marched     : Array TextureView
+  marchedData : BindGroup
 
 /-- What drawing a frame needs, made once. -/
 structure Renderer where
@@ -87,6 +92,12 @@ structure Renderer where
   /-- The sand's pipeline, and its wireframe's. -/
   backdrop : RenderPipeline
   surface  : RenderPipeline
+  /-- The reef's framework: the bommies. -/
+  bommies  : Bommies
+  /-- The seabed's map, and its bake: run once, on the first frame, when
+  the frame's uniforms hold the floor and the sun. -/
+  seabed   : Seabed
+  seabedBaked : IO.Ref Bool
   /-- The marine snow, and the last frame's time, for its step. -/
   snow     : Snow
   lastTime : IO.Ref Float
@@ -108,6 +119,13 @@ structure Renderer where
   shaftBlend  : RenderPipeline
   shaftBlendLayout : BindGroupLayout
   shaftBlendData   : IO.Ref (Option BindGroup)
+  /-- The shafts' light smoothed at its own size, along x into a second
+  target of its size, and back along y (`shaders/shaftblend.wgsl`): the
+  pipelines, the second target, and the bind group that reads it. -/
+  shaftBlurX       : RenderPipeline
+  shaftBlurY       : RenderPipeline
+  shaftBlurTarget  : IO.Ref (Option TextureView)
+  shaftBlurData    : IO.Ref (Option BindGroup)
   shaftSampler     : Sampler
   /-- The scene's light made colour for the display, with its bind group's
   layout (the bind group is made with the scene's target). -/
@@ -138,8 +156,10 @@ structure Renderer where
   depth    : IO.Ref (Option Depth)
   /-- The text over it all. -/
   overlay  : Overlay
-  /-- The frame's time on the GPU, if the device can stamp it. -/
+  /-- The frame's time on the GPU, if the device can stamp it; and
+whether each of its parts is timed (`passes`). -/
   timing   : Option Timing
+  profile  : Bool
   /-- Frames drawn, for the timing's ring. -/
   frames   : IO.Ref Nat
 
@@ -171,7 +191,8 @@ the swell, with its waves' wave numbers): 448 bytes.
 -/
 def frameBytes (viewProj : Mat4) (camera : Camera) (tanHalf aspect : Float)
     (width height time : Float) (grid : Grid) (floor : Floor) (cells : Nat)
-    (ripples : Ripples) (grains : Grains) (sun : Sun) (water : Water) :
+    (ripples : Ripples) (grains : Grains) (sun : Sun) (water : Water)
+    (envelope : Bool := false) :
     ByteArray :=
   let light := sun.direction
   let pixel := 2 * tanHalf / max height 1
@@ -199,7 +220,9 @@ def frameBytes (viewProj : Mat4) (camera : Camera) (tanHalf aspect : Float)
     ++ [w.surfaceGrid.toFloat, w.surfaceReach, near, far]
     ++ [w.shafts, w.shaftSteps.toFloat, w.shaftReach, w.exposure]
     ++ [w.swellAtWind, w.swellPeriod, w.swellSpread, 0]
-    ++ (swellPeriodFractions.map fun f => waveNumber (w.swellPeriod * f) w.depth).toList).foldl
+    ++ (swellPeriodFractions.map fun f => waveNumber (w.swellPeriod * f) w.depth).toList
+    ++ [reefOrigin.x, reefOrigin.y, reefOrigin.z, reefCell]
+    ++ (let (nx, ny, nz) := reefDims; [nx.toFloat, ny.toFloat, nz.toFloat, if envelope then 1 else 0])).foldl
     pushF32 ByteArray.empty
 
 /-- The floor's quadtree, as `floor` says. -/
@@ -250,15 +273,23 @@ def pipeline (device : Device) (label : String) (layout : PipelineLayout)
     }
   }
 
-/-- What is timed, in order: the one pass, the frame. -/
-def passes : Array String := #["frame"]
+/-- What is timed, in order: the frame, as one span from the scene's
+pass to the last; or, profiling, each part of it alone, the scene's pass
+split in three (which costs a little: the scene stored and loaded again
+between them). -/
+def passes (profile : Bool) : Array String :=
+  if profile then
+    #["caustics", "snow", "mirror", "march", "shade", "sand", "surface", "shafts", "resolve"]
+  else #["frame"]
 
 /-- A renderer drawing into targets of `format`, the floor `floor`, its
 ripples `ripples` and its grains `grains` (baked here), under `water`
-(its caustics baked here too); timing its passes if `timestamps`. -/
+(its caustics baked here too); timing its passes if `timestamps`, each
+part alone if `profile`. -/
 def Renderer.create (device : Device) (format : TextureFormat)
     (floor : Floor) (ripples : Ripples) (grains : Grains) (water : Water)
-    (timestamps : Bool := false) : IO Renderer := do
+    (sun : Sun) (timestamps : Bool := false) (profile : Bool := false) :
+    IO Renderer := do
   -- One layout for every pipeline here: the frame's uniforms, the floor's
   -- nodes, and the tiles, so that one bind group serves them all (a
   -- pipeline's own layout is exclusive to it).
@@ -271,7 +302,7 @@ def Renderer.create (device : Device) (format : TextureFormat)
         buffer := { type := .readOnlyStorage } },
       { binding := 2, visibility := .vertex ||| .fragment,
         texture := { sampleType := .float, viewDimension := .«2d» } },
-      { binding := 3, visibility := .vertex ||| .fragment,
+      { binding := 3, visibility := .vertex ||| .fragment ||| .compute,
         sampler := { type := .filtering } },
       { binding := 4, visibility := .fragment,
         texture := { sampleType := .float, viewDimension := .«2dArray» } },
@@ -280,7 +311,13 @@ def Renderer.create (device : Device) (format : TextureFormat)
       { binding := 6, visibility := .vertex ||| .fragment,
         texture := { sampleType := .float, viewDimension := .«2dArray» } },
       { binding := 7, visibility := .vertex ||| .fragment ||| .compute,
-        buffer := { type := .readOnlyStorage } }
+        buffer := { type := .readOnlyStorage } },
+      { binding := 8, visibility := .fragment ||| .compute,
+        texture := { sampleType := .unfilterableFloat, viewDimension := .«3d» } },
+      { binding := 9, visibility := .vertex ||| .fragment ||| .compute,
+        texture := { sampleType := .float, viewDimension := .«2d» } },
+      { binding := 10, visibility := .vertex ||| .fragment ||| .compute,
+        texture := { sampleType := .float, viewDimension := .«2d» } }
     ]
   }
   let layout ← device.createPipelineLayout {
@@ -294,6 +331,7 @@ def Renderer.create (device : Device) (format : TextureFormat)
   let waterModule ← createShader device "water" (shared ++ Shaders.background)
   let surfaceModule ← createShader device "surface" (shared ++ Shaders.surface)
   let snow ← Snow.create device water shared frameLayout sceneFormat depthFormat
+  let bommies ← Bommies.create device sun.direction shared frameLayout sceneFormat depthFormat
   let mirrorLayout ← device.createBindGroupLayout {
     label   := "reflection"
     entries := #[
@@ -346,6 +384,15 @@ def Renderer.create (device : Device) (format : TextureFormat)
       targets    := #[{ format := sceneFormat, blend := some addBlend }]
     }
   }
+  let shaftBlur (entry : String) := device.createRenderPipeline {
+    label    := "shaft blur"
+    layout   := some shaftBlendPipelineLayout
+    vertex   := { module := shaftBlendModule, entryPoint := some "vs" }
+    fragment := some {
+      module := shaftBlendModule, entryPoint := some entry
+      targets := #[{ format := shaftFormat }] } }
+  let shaftBlurX ← shaftBlur "fs_x"
+  let shaftBlurY ← shaftBlur "fs_y"
   let shaftSampler ← device.createSampler (some {
     label := "shafts", addressModeU := .clampToEdge, addressModeV := .clampToEdge,
     magFilter := .linear, minFilter := .linear })
@@ -392,10 +439,7 @@ def Renderer.create (device : Device) (format : TextureFormat)
   let caustics ← Caustics.bake device water
   let (tile, horizons) ← ripples.bake device
   let grainTile ← grains.bake device
-  let data ← device.createBindGroup {
-    label   := "frame"
-    layout  := frameLayout
-    entries := #[
+  let frameEntries (seabedView flowView : TextureView) : Array BindGroupEntry := #[
       { binding := 0, buffer := some frame },
       { binding := 1, buffer := some mesh.nodes },
       { binding := 2, textureView := some tile.view },
@@ -403,8 +447,19 @@ def Renderer.create (device : Device) (format : TextureFormat)
       { binding := 4, textureView := some grainTile.view },
       { binding := 5, textureView := some horizons.view },
       { binding := 6, textureView := some caustics.view },
-      { binding := 7, buffer := some caustics.field }
+      { binding := 7, buffer := some caustics.field },
+      { binding := 8, textureView := some bommies.fieldView },
+      { binding := 9, textureView := some seabedView },
+      { binding := 10, textureView := some flowView }
     ]
+  let seabed ← Seabed.create device shared frameLayout
+    (← device.createBindGroup {
+      label := "frame for the seabed's bake", layout := frameLayout
+      entries := frameEntries (← placeholderView device) (← placeholderView device) })
+  let data ← device.createBindGroup {
+    label   := "frame"
+    layout  := frameLayout
+    entries := frameEntries seabed.view seabed.flowView
   }
   -- The reflection's: the same, but a mirrored frame and its own nodes.
   let mirrorFrame ← createBuffer device "reflection frame" .uniform
@@ -423,13 +478,18 @@ def Renderer.create (device : Device) (format : TextureFormat)
       { binding := 4, textureView := some grainTile.view },
       { binding := 5, textureView := some horizons.view },
       { binding := 6, textureView := some caustics.view },
-      { binding := 7, buffer := some caustics.field }
+      { binding := 7, buffer := some caustics.field },
+      { binding := 8, textureView := some bommies.fieldView },
+      { binding := 9, textureView := some seabed.view },
+      { binding := 10, textureView := some seabed.flowView }
     ]
   }
   return {
-    device, format, backdrop, surface, snow, mirrorFrame, mirrorNodes, mirrorData, mirrorLayout,
+    device, format, backdrop, surface, snow, bommies, seabed, mirrorFrame, mirrorNodes, mirrorData, mirrorLayout,
     mirrorSampler, surfaceIndices, shafts, shaftLayout, sand,
     sandWire, grid, frame, data, horizons, caustics, shaftBlend, shaftBlendLayout,
+    shaftBlurX, shaftBlurY,
+    shaftBlurTarget := ← IO.mkRef none, shaftBlurData := ← IO.mkRef none,
     shaftSampler, resolve, resolveLayout
     shaftData      := ← IO.mkRef none
     shaftTarget    := ← IO.mkRef none
@@ -442,9 +502,11 @@ def Renderer.create (device : Device) (format : TextureFormat)
     drawn   := ← IO.mkRef 0
     depth   := ← IO.mkRef none
     overlay := ← Overlay.create device format depthFormat
-    timing  := ← Timing.create device timestamps passes.size
+    timing  := ← Timing.create device timestamps (passes profile).size
+    profile
     frames  := ← IO.mkRef 0
     lastTime := ← IO.mkRef 0
+    seabedBaked := ← IO.mkRef false
   }
 
 /-- The floor's mesh made again, for `floor` as it is now: its patch; the
@@ -491,8 +553,17 @@ def Renderer.depthFor (r : Renderer) (width height : UInt32) : IO Depth := do
     entries := #[{ binding := 0, textureView := some mirror },
                  { binding := 1, sampler := some r.mirrorSampler }]
   }
+  let marched ← marchedFormats.mapM fun format => do
+    let t ← r.device.createTexture {
+      label := "rock marched", usage := .renderAttachment ||| .textureBinding
+      size := { width, height }, format }
+    t.createView none
+  let marchedData ← r.device.createBindGroup {
+    label := "rock marched", layout := r.bommies.baker.shadeLayout
+    entries := #[{ binding := 0, textureView := marched[0]? },
+                 { binding := 1, textureView := marched[1]? }] }
   let d : Depth := { texture, view := ← texture.createView none, width, height,
-                     scene, resolve, mirror, mirrorData
+                     scene, resolve, mirror, mirrorData, marched, marchedData
                      mirrorDepth := ← mirrorDepthTexture.createView none }
   r.depth.set (some d)
   -- The shafts read it: their bind group made for it; and their target,
@@ -510,6 +581,20 @@ def Renderer.depthFor (r : Renderer) (width height : UInt32) : IO Depth := do
   }
   let halfView ← half.createView none
   r.shaftTarget.set (some halfView)
+  let blurred ← r.device.createTexture {
+    label  := "shafts blurred"
+    usage  := .renderAttachment ||| .textureBinding
+    size   := { width := max 1 (width / 4), height := max 1 (height / 4) }
+    format := shaftFormat
+  }
+  let blurredView ← blurred.createView none
+  r.shaftBlurTarget.set (some blurredView)
+  r.shaftBlurData.set (some (← r.device.createBindGroup {
+    label   := "shaft blur"
+    layout  := r.shaftBlendLayout
+    entries := #[{ binding := 0, textureView := some blurredView },
+                 { binding := 1, sampler := some r.shaftSampler }]
+  }))
   r.shaftBlendData.set (some (← r.device.createBindGroup {
     label   := "shaft blend"
     layout  := r.shaftBlendLayout
@@ -549,7 +634,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   r.queue.writeBuffer r.frame 0
     (frameBytes viewProj app.camera (fovY / 2).tan aspect app.width.toFloat
       app.height.toFloat app.time app.grid app.floor floor.cells app.ripples
-      app.grains app.sun app.water)
+      app.grains app.sun app.water app.overlays.envelope)
   -- The floor's nodes for this eye and view.
   let nodes := app.floor.quadtree.select eye (Frustum.ofMatrix viewProj)
   r.queue.writeBuffer floor.nodes 0
@@ -580,19 +665,31 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   -- The sea at this moment, for the surface: the same moment the
   -- caustics' loop is at.
   let loop := app.water.loop
+  -- (Profiling, each part's stamps: `passes`.)
+  let profile := r.profile
+  let part (i : Nat) := if profile then Timing.writesFor r.timing i else none
   r.caustics.evolve r.queue encoder (app.time - (app.time / loop).floor * loop)
+    r.timing (if profile then some 0 else none)
   -- The snow, a step on.
   let last ← r.lastTime.get
   r.lastTime.set app.time
   r.snow.step r.queue encoder r.data (min 0.1 (max 0 (app.time - last)))
-    app.water.snowReach app.time
+    app.water.snowReach app.time (part 1)
+  -- The bommies' fine level, about the eye.
+  r.bommies.update r.queue encoder eye
+  -- The seabed's map, once.
+  unless ← r.seabedBaked.get do
+    r.seabed.bake encoder
+    r.seabedBaked.set true
   -- The reflection, first: the sand as the surface mirrors it.
   let pass ← encoder.beginRenderPass {
+    label := "mirror"
     colorAttachments := #[{ view := some depth.mirror, loadOp := .clear,
                             storeOp := .store, clearValue := { r := 0, g := 0, b := 0, a := 0 } }]
     depthStencilAttachment := some {
       view := depth.mirrorDepth, depthLoadOp := .clear, depthStoreOp := .discard
       depthClearValue := some 1 }
+    timestampWrites := part 2
   }
   pass.setBindGroup 0 (some r.mirrorData) #[]
   pass.setPipeline r.sand
@@ -600,26 +697,52 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The scene, in light: the water behind, the sand, the surface; its
   -- depth kept.
+  -- The rock's march, first: what it finds at each pixel, and its depth,
+  -- which the scene's pass goes on with.
   let pass ← encoder.beginRenderPass {
-    colorAttachments := #[{
-      view       := some depth.scene
-      loadOp     := .clear
-      storeOp    := .store
-      clearValue := { r := 0, g := 0, b := 0, a := 1 }
-    }]
+    label := "rock march"
+    colorAttachments := depth.marched.map fun view =>
+      { view := some view, loadOp := .clear, storeOp := .store
+        clearValue := { r := 0, g := 0, b := 0, a := 0 } }
     depthStencilAttachment := some {
-      view            := depth.view
-      depthLoadOp     := .clear
-      depthStoreOp    := .store
-      depthClearValue := some 1
-    }
-    timestampWrites := Timing.beginsFor r.timing 0
+      view := depth.view, depthLoadOp := .clear, depthStoreOp := .store
+      depthClearValue := some 1 }
+    timestampWrites := if profile then part 3 else Timing.beginsFor r.timing 0
   }
   pass.setBindGroup 0 (some r.data) #[]
+  r.bommies.draw pass
+  pass.«end»
+  -- (Profiling, three passes: the rock's shading, the sand, the surface.)
+  let scenePass (first : Bool) (stamps : Option PassTimestampWrites) := do
+    let loadOp : LoadOp := if first then .clear else .load
+    let pass ← encoder.beginRenderPass {
+      label := "scene"
+      colorAttachments := #[{
+        view       := some depth.scene
+        loadOp     := loadOp
+        storeOp    := .store
+        clearValue := { r := 0, g := 0, b := 0, a := 1 }
+      }]
+      depthStencilAttachment := some {
+        view            := depth.view
+        depthLoadOp     := .load
+        depthStoreOp    := .store
+        depthClearValue := some 1
+      }
+      timestampWrites := stamps
+    }
+    pass.setBindGroup 0 (some r.data) #[]
+    return pass
+  let pass ← scenePass true (if profile then part 4 else none)
   pass.setPipeline r.backdrop
   pass.draw 3 1 0 0
+  -- The rock, shaded where its march found it.
+  r.bommies.shade pass depth.marchedData
+  let pass ← if profile then do pass.«end»; scenePass false (part 5) else pure pass
+  pass.setBindGroup 0 (some r.data) #[]
   pass.setPipeline r.sand
   r.drawFloor pass count (wire := false)
+  let pass ← if profile then do pass.«end»; scenePass false (part 6) else pure pass
   pass.setPipeline r.surface
   pass.setBindGroup 1 (some depth.mirrorData) #[]
   pass.setIndexBuffer r.surfaceIndices .uint32 0 (r.surfaceCount.toUInt64 * 4)
@@ -628,18 +751,34 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The light in the water, at half size, reading the scene's depth;
   -- then added over the scene, smoothed.
-  if let (some data, some target, some blendData) :=
-      (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get) then
+  if let (some data, some target, some blendData, some blurTarget, some blurData) :=
+      (← r.shaftData.get, ← r.shaftTarget.get, ← r.shaftBlendData.get,
+       ← r.shaftBlurTarget.get, ← r.shaftBlurData.get) then
     let pass ← encoder.beginRenderPass {
+      label := "shafts"
       colorAttachments := #[{ view := some target, loadOp := .clear, storeOp := .store }]
+      timestampWrites := if profile then Timing.beginsFor r.timing 7 else none
     }
     pass.setBindGroup 0 (some r.data) #[]
     pass.setBindGroup 1 (some data) #[]
     pass.setPipeline r.shafts
     pass.draw 3 1 0 0
     pass.«end»
+    -- Smoothed at its own size: along x, and back along y.
+    for (pipe, into, source) in [(r.shaftBlurX, blurTarget, blendData), (r.shaftBlurY, target, blurData)] do
+      let pass ← encoder.beginRenderPass {
+        label := "shafts smoothed"
+        colorAttachments := #[{ view := some into, loadOp := .clear, storeOp := .store }]
+      }
+      pass.setBindGroup 0 (some r.data) #[]
+      pass.setBindGroup 1 (some source) #[]
+      pass.setPipeline pipe
+      pass.draw 3 1 0 0
+      pass.«end»
     let pass ← encoder.beginRenderPass {
+      label := "shafts blended"
       colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]
+      timestampWrites := if profile then Timing.endsFor r.timing 7 else none
     }
     pass.setBindGroup 0 (some r.data) #[]
     pass.setBindGroup 1 (some blendData) #[]
@@ -648,6 +787,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
     pass.«end»
   -- The development overlays, in light too, against the scene's depth.
   let pass ← encoder.beginRenderPass {
+    label := "overlays"
     colorAttachments := #[{ view := some depth.scene, loadOp := .load, storeOp := .store }]
     depthStencilAttachment := some {
       view            := depth.view
@@ -655,6 +795,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       depthStoreOp    := .discard
       depthClearValue := some 1
     }
+    timestampWrites := if profile then Timing.beginsFor r.timing 8 else none
   }
   pass.setBindGroup 0 (some r.data) #[]
   if app.overlays.wireframe then
@@ -666,6 +807,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   pass.«end»
   -- The light made colour, into the target; the text over that.
   let pass ← encoder.beginRenderPass {
+    label := "resolve"
     colorAttachments := #[{ view := some view, loadOp := .clear, storeOp := .store }]
     depthStencilAttachment := some {
       view            := depth.view
@@ -673,7 +815,7 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
       depthStoreOp    := .discard
       depthClearValue := some 1
     }
-    timestampWrites := Timing.endsFor r.timing 0
+    timestampWrites := Timing.endsFor r.timing (if profile then 8 else 0)
   }
   pass.setBindGroup 0 (some r.data) #[]
   pass.setBindGroup 1 (some depth.resolve) #[]
@@ -688,6 +830,9 @@ def Renderer.draw (r : Renderer) (app : App) (texture : Texture) :
   if timed then
     if let some t := r.timing then t.collect n
   r.frames.set (n + 1)
+
+/-- The names of the passes `gpuTimes` times. -/
+def Renderer.passNames (r : Renderer) : Array String := passes r.profile
 
 /-- The latest frame's passes' times on the GPU, in nanoseconds, if any. -/
 def Renderer.gpuTimes (r : Renderer) : IO (Option (Array Nat)) :=

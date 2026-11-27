@@ -163,9 +163,10 @@ fn scattered(cosine : f32, g : f32) -> f32 {
   let t = frame.screen.z;
   let toSurface = max(frame.water.x - p.y, 0.0) / max(sun.y, 0.1);
   var onSurface = p.xz + sun.xz * toSurface;
-  let floating = debrisAt(onSurface, swellDriftAt(onSurface, t), t, 0.004 + toSurface * 0.0093).x;
-  let bending = swellBending(onSurface, t, toSurface);
-  onSurface -= swellDriftAt(onSurface, t) + bending.xy;
+  let swell = swellAt(onSurface, t);
+  let floating = debrisAt(onSurface, swell.offset, t, 0.004 + toSurface * 0.0093).x;
+  let bending = swellBendingOf(swell, toSurface);
+  onSurface -= swell.offset + bending.xy;
   let moments = frame.caustic.z;
   let moment = fract(t / frame.caustic.y) * moments;
   let layer = i32(floor(moment));

@@ -67,7 +67,8 @@ def Stats.frame (s : Stats) (now busy : Nat) (passes : Array String)
       else
         let each := (passes.zip s.gpu).map fun (name, ns) =>
           s!"{name} {fixed (ms (ns.toFloat / s.timed.toFloat)) 2}"
-        s!"gpu {" ".intercalate each.toList}"
+        let total := s.gpu.foldl (· + ·) 0
+        s!"gpu {fixed (ms (total.toFloat / s.timed.toFloat)) 2} ms: {" ".intercalate each.toList}"
     let text :=
       s!"{padLeft (fixed (frames * 1e9 / elapsed) 1) 5} fps \
         {padLeft (fixed (ms (elapsed / frames)) 2) 6} ms\n\

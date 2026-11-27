@@ -1,6 +1,7 @@
 import Reef.App
 import Reef.Floor
 import Reef.Tile
+import Reef.Timing
 
 /-!
 # The marine snow
@@ -125,10 +126,11 @@ def Snow.create (device : Device) (water : Water) (shared : String)
 camera: the pool written (on `queue`, before the encoder's commands are
 submitted), the compute encoded on `encoder`. -/
 def Snow.step (s : Snow) (queue : Queue) (encoder : CommandEncoder)
-    (frameData : BindGroup) (dt reach time : Float) : IO Unit := do
+    (frameData : BindGroup) (dt reach time : Float)
+    (stamps : Option PassTimestampWrites := none) : IO Unit := do
   if s.count == 0 then return
   queue.writeBuffer s.pool 0 (snowPoolBytes s.count dt reach time)
-  let pass ← encoder.beginComputePass none
+  let pass ← encoder.beginComputePass (some { timestampWrites := stamps })
   pass.setBindGroup 0 (some frameData) #[]
   pass.setBindGroup 1 (some s.stepData) #[]
   pass.setPipeline s.stepper

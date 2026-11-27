@@ -45,6 +45,18 @@ fn massAt(p : vec3f) -> f32 {
   return textureSampleLevel(massField, massSampler, uvw, 0.0).r;
 }
 
+// The mass's normal at `p`: its field's gradient, by differences on a
+// tetrahedron 6 cm across (more than half a cell, so smooth across them).
+fn fieldNormal(p : vec3f) -> vec3f {
+  let e = 0.06;
+  let a = vec3f(1.0, -1.0, -1.0);
+  let b = vec3f(-1.0, -1.0, 1.0);
+  let c = vec3f(-1.0, 1.0, -1.0);
+  let d = vec3f(1.0, 1.0, 1.0);
+  return normalize(a * massAt(p + a * e) + b * massAt(p + b * e)
+                   + c * massAt(p + c * e) + d * massAt(p + d * e));
+}
+
 // The detail tile's width, in metres (`Reef.rockTileWidth`).
 const rockTile = 0.25;
 
@@ -307,9 +319,13 @@ fn marchRock(dir : vec3f, entry : f32) -> vec2f {
   // every band at least a footprint long, fading in from one to three.
   // (The mesh's normal is the inflated mass's, smooth: the field's own
   // bands, the crags and domes and pits, put back, exactly.)
-  let baked = rockDisplacement(toWorld(dir * march), 0.0, 1.0, 1.0, 0, bakedBands).height.yzw;
-  let smoothNormal = normalize(in.normal);
-  let massNormal = normalize(smoothNormal - (baked - smoothNormal * dot(smoothNormal, baked)));
+  // (The field's own gradient at the rock, its bands with it: the same
+  // from wherever the point is seen. Not the mesh's normal, which is
+  // where the ray entered the shell, a hand out, and so another point of
+  // it for each way the rock is looked at: everything that goes by the
+  // normal slid over the rock as the camera moved. Differences over more
+  // than half a cell, so smooth across the cells.)
+  let massNormal = fieldNormal(world);
   let geometric = normalize(massNormal - (detail.height.yzw - massNormal * dot(massNormal, detail.height.yzw)));
   // The normal materials go by: the mass's, and the crags', domes' and
   // pits' of ten centimetres and more (the march's own), which are whole
@@ -407,7 +423,16 @@ fn pixelStep(ndc : vec2f, along : vec2f, rel : vec3f, n : vec3f) -> vec3f {
   let detailSlope = vec3f(0.0, sx.x, sx.y) * wd.x + vec3f(sy.x, 0.0, sy.y) * wd.y
     + vec3f(sz.x, sz.y, 0.0) * wd.z;
   let cavity = s0.x.z * wd.x + s0.y.z * wd.y + s0.z.z * wd.z;
-  let rise = s0.x.w * wd.x + s0.y.w * wd.y + s0.z.w * wd.z;
+  // (The height the sand fills to, read at a level of the tile's mips
+  // that does not change with the view: features of a few millimetres,
+  // or the pixel's own, if wider (beyond ten metres or so). By the
+  // pixel's alone, the sand's edges would move as the camera did, the
+  // height under them averaged over more of the tile or less.)
+  let riseLod = max(4.0, log2(max(length(stepX), length(stepY)) / (rockTile / 1024.0)));
+  var rise = 0.0;
+  if (wd.x > 0.02) { rise += wd.x * textureSampleLevel(rockDetail, rockSampler, tp.yz + vec2f(0.31, 0.17), 0, riseLod).w; }
+  if (wd.y > 0.02) { rise += wd.y * textureSampleLevel(rockDetail, rockSampler, tp.xz + vec2f(0.63, 0.41), 0, riseLod).w; }
+  if (wd.z > 0.02) { rise += wd.z * textureSampleLevel(rockDetail, rockSampler, tp.xy + vec2f(0.07, 0.83), 0, riseLod).w; }
   let tone = s1.x * wd.x + s1.y * wd.y + s1.z * wd.z;
   // Where it meets the sand: how high above the sand under it (the
   // seabed's, its moat and tails and all).
